@@ -20,7 +20,13 @@ from backend.models import (
 
 logger = logging.getLogger("hookcut.find_clips")
 
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODELS = [
+    GEMINI_MODEL,
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+]
 TWO_HOURS_SEC = 2 * 3600
 CHUNK_DURATION_SEC = 35 * 60  # 35-minute chunks when video > 2 hours
 
@@ -205,11 +211,13 @@ def _call_gemini_with_retry(
         f"{transcript_text}"
     )
 
+    models_to_try = list(dict.fromkeys(FALLBACK_MODELS))
     last_err: Optional[Exception] = None
     for attempt in range(1, max_retries + 1):
+        model_name = models_to_try[(attempt - 1) % len(models_to_try)]
         try:
             response = client.models.generate_content(
-                model=GEMINI_MODEL,
+                model=model_name,
                 contents=user_prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
@@ -226,7 +234,7 @@ def _call_gemini_with_retry(
             raise ValueError("Empty response from Gemini.")
         except Exception as exc:
             last_err = exc
-            logger.warning("Gemini call failed (attempt %d/%d): %s", attempt, max_retries, exc)
+            logger.warning("Gemini call failed on %s (attempt %d/%d): %s", model_name, attempt, max_retries, exc)
             if attempt < max_retries:
                 time.sleep(2 * attempt)
 

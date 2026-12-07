@@ -2,13 +2,47 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 from typing import Optional
 
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 import ctranslate2
+import numpy as np
 from faster_whisper import WhisperModel
 
+from backend.cut import find_ffmpeg
 from backend.models import Transcript, TranscriptSegment, WordTimestamp
+
+
+def _decode_audio_16k_mono(video_path: Path) -> np.ndarray:
+    """Decode video_path audio to 16kHz mono float32 numpy array via ffmpeg (bypasses PyAV)."""
+    ffmpeg = find_ffmpeg()
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-threads",
+        "0",
+        "-i",
+        str(video_path),
+        "-f",
+        "s16le",
+        "-ac",
+        "1",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        "16000",
+        "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg audio decode failed (code {proc.returncode}): {proc.stderr.decode(errors='ignore')[-400:]}"
+        )
+    return np.frombuffer(proc.stdout, np.int16).flatten().astype(np.float32) / 32768.0
 
 
 def _select_device_and_compute() -> tuple[str, str]:
@@ -35,25 +69,37 @@ def transcribe_video(
         print(f"[transcribe] Using cached transcript: {cache_path}")
         return Transcript.model_validate_json(cache_path.read_text(encoding="utf-8"))
 
-    device, compute_type = _select_device_and_compute()
-    print(
-        f"[transcribe] Loading faster-whisper '{model_size}' "
-        f"(device={device}, compute_type={compute_type}, language={lang_key})..."
-    )
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
-
+    audio = _decode_audio_16k_mono(video_path)
     lang_arg: Optional[str] = None if lang_key == "auto" else lang_key
-    segments_iter, info = model.transcribe(
-        str(video_path),
-        language=lang_arg,
-        word_timestamps=True,
-        vad_filter=True,
-    )
+
+    def _run_transcribe(dev: str, ctype: str):
+        print(
+            f"[transcribe] Loading faster-whisper '{model_size}' "
+            f"(device={dev}, compute_type={ctype}, language={lang_key})..."
+        )
+        mdl = WhisperModel(model_size, device=dev, compute_type=ctype)
+        segs_iter, tr_info = mdl.transcribe(
+            audio,
+            language=lang_arg,
+            word_timestamps=True,
+            vad_filter=True,
+        )
+        return list(segs_iter), tr_info
+
+    device, compute_type = _select_device_and_compute()
+    try:
+        raw_segments, info = _run_transcribe(device, compute_type)
+    except Exception as exc:
+        if device == "cuda":
+            print(f"[transcribe] CUDA inference failed ({exc}); falling back to CPU int8...")
+            raw_segments, info = _run_transcribe("cpu", "int8")
+        else:
+            raise
 
     segments: list[TranscriptSegment] = []
     all_words: list[WordTimestamp] = []
 
-    for seg in segments_iter:
+    for seg in raw_segments:
         seg_words: list[WordTimestamp] = []
         for w in seg.words or []:
             txt = w.word.strip()

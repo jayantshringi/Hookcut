@@ -10,6 +10,8 @@ from typing import Optional
 
 import yt_dlp
 
+from backend.cut import find_ffmpeg
+
 
 @dataclass
 class DownloadResult:
@@ -93,7 +95,16 @@ def download_video(
         with yt_dlp.YoutubeDL(probe_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as exc:
-        raise RuntimeError(_classify_ytdlp_error(str(exc))) from exc
+        if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+            print("[download] SSL verification failed; retrying yt-dlp with nocheckcertificate=True")
+            probe_opts["nocheckcertificate"] = True
+            try:
+                with yt_dlp.YoutubeDL(probe_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+            except yt_dlp.utils.DownloadError as exc2:
+                raise RuntimeError(_classify_ytdlp_error(str(exc2))) from exc2
+        else:
+            raise RuntimeError(_classify_ytdlp_error(str(exc))) from exc
 
     video_id = str(info.get("id") or guessed_id or "video")
     title = str(info.get("title") or video_id)
@@ -122,10 +133,13 @@ def download_video(
         "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
         "merge_output_format": "mp4",
         "outtmpl": str(vid_dir / "source.%(ext)s"),
+        "ffmpeg_location": str(Path(find_ffmpeg()).parent),
         "noplaylist": True,
         "quiet": False,
         "no_warnings": True,
     }
+    if probe_opts.get("nocheckcertificate"):
+        dl_opts["nocheckcertificate"] = True
     if cookies_from_browser:
         dl_opts["cookiesfrombrowser"] = (cookies_from_browser,)
 

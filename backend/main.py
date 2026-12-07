@@ -44,24 +44,25 @@ def run_pipeline(
 
     logger.info("[1/7] Downloading video from YouTube...")
     dl = download_video(url, cookies_from_browser=cookies_from_browser)
-    logger.info("Downloaded: %s (%.1fs)", dl.title, dl.duration)
+    logger.info("Downloaded: %s (%.1fs)", dl.title, dl.duration_sec)
 
     logger.info("[2/7] Transcribing with faster-whisper (model=%s, language=%s)...", whisper_model, language or "auto")
     transcript = transcribe_video(
         dl.video_path,
         video_id=dl.video_id,
+        cache_dir=dl.cache_dir,
         model_size=whisper_model,
-        language=language,
+        language=language or "auto",
     )
     logger.info(
         "Transcript ready: %d segments, %d words, language=%s",
         len(transcript.segments),
-        len(transcript.all_words),
+        len(transcript.words),
         transcript.language,
     )
 
     logger.info("[3/7] Finding up to %d viral clips with Gemini...", num_clips)
-    clips = find_clips(transcript, num_clips=num_clips)
+    clips = find_clips(transcript, target_clips=num_clips)
     if not clips:
         raise RuntimeError("No valid 30-90s clips were found in this video.")
 
@@ -92,7 +93,7 @@ def run_pipeline(
                 cut_clip(dl.video_path, clip.start, clip.end, raw_cut)
                 reframe_to_vertical(raw_cut, reframed)
 
-                clip_words = extract_clip_words(transcript.all_words, clip.start, clip.end)
+                clip_words = extract_clip_words(transcript.words, clip.start, clip.end)
                 if clip_words:
                     generate_ass_subtitles(clip_words, ass_path)
                     burn_captions(reframed, ass_path, captioned)
