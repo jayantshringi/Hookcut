@@ -10,6 +10,12 @@ from typing import Optional
 
 import yt_dlp
 
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:
+    pass
+
 from backend.cut import find_ffmpeg
 
 
@@ -55,6 +61,11 @@ def _classify_ytdlp_error(message: str) -> str:
         )
     if "video unavailable" in lower or "removed" in lower:
         return "This YouTube video is unavailable or has been removed."
+    if "certificate_verify_failed" in lower or "certificate verify failed" in lower or "sslerror" in lower:
+        return (
+            "SSL certificate verification failed. If you are behind a corporate/TLS proxy, "
+            "install its root certificate into the Windows trust store or pass --insecure."
+        )
     return f"yt-dlp download failed: {message}"
 
 
@@ -62,6 +73,7 @@ def download_video(
     url: str,
     cache_root: Path = Path("cache"),
     cookies_from_browser: Optional[str] = None,
+    insecure: bool = False,
 ) -> DownloadResult:
     """Download the best MP4 + audio for a YouTube URL into cache/<video_id>/source.mp4."""
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -90,21 +102,14 @@ def download_video(
     }
     if cookies_from_browser:
         probe_opts["cookiesfrombrowser"] = (cookies_from_browser,)
+    if insecure:
+        probe_opts["nocheckcertificate"] = True
 
     try:
         with yt_dlp.YoutubeDL(probe_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as exc:
-        if "CERTIFICATE_VERIFY_FAILED" in str(exc):
-            print("[download] SSL verification failed; retrying yt-dlp with nocheckcertificate=True")
-            probe_opts["nocheckcertificate"] = True
-            try:
-                with yt_dlp.YoutubeDL(probe_opts) as ydl:
-                    info = ydl.extract_info(url, download=False)
-            except yt_dlp.utils.DownloadError as exc2:
-                raise RuntimeError(_classify_ytdlp_error(str(exc2))) from exc2
-        else:
-            raise RuntimeError(_classify_ytdlp_error(str(exc))) from exc
+        raise RuntimeError(_classify_ytdlp_error(str(exc))) from exc
 
     video_id = str(info.get("id") or guessed_id or "video")
     title = str(info.get("title") or video_id)
@@ -138,7 +143,7 @@ def download_video(
         "quiet": False,
         "no_warnings": True,
     }
-    if probe_opts.get("nocheckcertificate"):
+    if insecure:
         dl_opts["nocheckcertificate"] = True
     if cookies_from_browser:
         dl_opts["cookiesfrombrowser"] = (cookies_from_browser,)

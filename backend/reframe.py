@@ -134,71 +134,79 @@ def smooth_crop_path(
     return smoothed
 
 
+_BLAZEFACE_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
+_BLAZEFACE_PATH = Path(__file__).resolve().parent / "models" / "blaze_face_short_range.tflite"
+
+
+def _ensure_blazeface_model() -> Path:
+    if _BLAZEFACE_PATH.exists() and _BLAZEFACE_PATH.stat().st_size > 10_000:
+        return _BLAZEFACE_PATH
+    import requests
+
+    _BLAZEFACE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logger.info("Downloading MediaPipe BlazeFace model to %s...", _BLAZEFACE_PATH)
+    resp = requests.get(_BLAZEFACE_URL, timeout=30)
+    resp.raise_for_status()
+    if len(resp.content) < 10_000:
+        raise RuntimeError("Downloaded BlazeFace model file is unexpectedly small.")
+    _BLAZEFACE_PATH.write_bytes(resp.content)
+    return _BLAZEFACE_PATH
+
+
 class _FaceDetector:
-    """Wrapper using MediaPipe FaceDetection when available, else OpenCV Haar cascade."""
+    """MediaPipe Tasks FaceDetector (BlazeFace); falls back to center-crop if unavailable."""
 
     def __init__(self) -> None:
-        self._mp_detector = None
-        self._haar = None
+        self._detector = None
+        self._mp = None
         try:
             import mediapipe as mp  # type: ignore
+            from mediapipe.tasks import python as mp_python  # type: ignore
+            from mediapipe.tasks.python import vision  # type: ignore
 
-            if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_detection"):
-                self._mp_detector = mp.solutions.face_detection.FaceDetection(
-                    model_selection=1,
-                    min_detection_confidence=0.45,
-                )
-                logger.debug("Using MediaPipe solutions.face_detection")
+            model_path = _ensure_blazeface_model()
+            options = vision.FaceDetectorOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
+                min_detection_confidence=0.45,
+            )
+            self._detector = vision.FaceDetector.create_from_options(options)
+            self._mp = mp
+            logger.info("Using MediaPipe Tasks FaceDetector (BlazeFace)")
         except Exception as exc:
-            logger.debug("MediaPipe solutions unavailable (%s); falling back to Haar cascade", exc)
-
-        if self._mp_detector is None:
-            cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-            self._haar = cv2.CascadeClassifier(cascade_path)
-            logger.debug("Using OpenCV Haar cascade face detector")
+            logger.warning("MediaPipe FaceDetector unavailable (%s); falling back to center crop.", exc)
 
     def detect(self, bgr_frame) -> List[FaceBox]:
+        if self._detector is None or self._mp is None:
+            return []
         h, w = bgr_frame.shape[:2]
         if w <= 0 or h <= 0:
             return []
 
-        if self._mp_detector is not None:
-            rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-            res = self._mp_detector.process(rgb)
-            faces: List[FaceBox] = []
-            if res and res.detections:
-                for det in res.detections:
-                    box = det.location_data.relative_bounding_box
-                    score = float(det.score[0]) if det.score else 0.8
-                    faces.append(
-                        FaceBox(
-                            cx=float(box.xmin + box.width / 2.0),
-                            cy=float(box.ymin + box.height / 2.0),
-                            width=float(box.width),
-                            height=float(box.height),
-                            score=score,
-                        )
+        rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+        mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+        res = self._detector.detect(mp_image)
+        faces: List[FaceBox] = []
+        if res and res.detections:
+            for det in res.detections:
+                bbox = det.bounding_box
+                score = float(det.categories[0].score) if det.categories else 0.8
+                faces.append(
+                    FaceBox(
+                        cx=(bbox.origin_x + bbox.width / 2.0) / w,
+                        cy=(bbox.origin_y + bbox.height / 2.0) / h,
+                        width=bbox.width / w,
+                        height=bbox.height / h,
+                        score=score,
                     )
-            return faces
-
-        gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
-        rects = self._haar.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(36, 36))
-        faces = []
-        for (rx, ry, rw, rh) in rects:
-            faces.append(
-                FaceBox(
-                    cx=(rx + rw / 2.0) / w,
-                    cy=(ry + rh / 2.0) / h,
-                    width=rw / w,
-                    height=rh / h,
-                    score=0.85,
                 )
-            )
         return faces
 
     def close(self) -> None:
-        if self._mp_detector is not None:
-            self._mp_detector.close()
+        if self._detector is not None:
+            self._detector.close()
 
 
 def _interpolate_center(keyframes: Sequence[CropKeyframe], time_sec: float) -> Tuple[float, float]:

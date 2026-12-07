@@ -5,4 +5,7 @@ pydantic>=2.7.0
 mediapipe>=0.10.14
 opencv-python>=4.9.0
 python-dotenv>=1.0.1
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
 pytest>=8.0.0
+truststore>=0.10.0

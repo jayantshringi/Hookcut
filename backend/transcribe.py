@@ -2,12 +2,35 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+
+def _register_nvidia_dll_dirs() -> None:
+    """Add pip-installed nvidia/*/bin folders to Windows DLL search path."""
+    if sys.platform != "win32":
+        return
+    for sp in sys.path:
+        nvidia_dir = Path(sp) / "nvidia"
+        if not nvidia_dir.is_dir():
+            continue
+        for bin_dir in nvidia_dir.glob("*/bin"):
+            if bin_dir.is_dir():
+                try:
+                    os.add_dll_directory(str(bin_dir))
+                except OSError:
+                    pass
+                if str(bin_dir) not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
+_register_nvidia_dll_dirs()
 
 import ctranslate2
 import numpy as np
@@ -15,6 +38,8 @@ from faster_whisper import WhisperModel
 
 from backend.cut import find_ffmpeg
 from backend.models import Transcript, TranscriptSegment, WordTimestamp
+
+logger = logging.getLogger("hookcut.transcribe")
 
 
 def _decode_audio_16k_mono(video_path: Path) -> np.ndarray:
@@ -91,7 +116,7 @@ def transcribe_video(
         raw_segments, info = _run_transcribe(device, compute_type)
     except Exception as exc:
         if device == "cuda":
-            print(f"[transcribe] CUDA inference failed ({exc}); falling back to CPU int8...")
+            logger.warning("CUDA inference failed (%s); falling back to CPU int8.", exc)
             raw_segments, info = _run_transcribe("cpu", "int8")
         else:
             raise

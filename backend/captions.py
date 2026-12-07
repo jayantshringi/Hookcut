@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import subprocess
 from pathlib import Path
-from typing import List, Sequence
+from typing import Dict, List, Optional, Sequence
+
+from google import genai
+from google.genai import types
+from pydantic import BaseModel
 
 from backend.cut import find_ffmpeg
 from backend.models import WordTimestamp
@@ -15,11 +21,99 @@ logger = logging.getLogger("hookcut.captions")
 FONTS_DIR = Path(__file__).resolve().parent / "fonts"
 DEFAULT_FONT_NAME = "Noto Sans Devanagari"
 
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
 # ASS uses &HAABBGGRR& color format
 COLOR_WHITE = "&H00FFFFFF&"
 COLOR_YELLOW = "&H0047E0FD&"  # #FDE047 (from Clean Minimal preset)
 COLOR_OUTLINE = "&H0009090B&"
 COLOR_SHADOW = "&H99000000&"
+
+# Ported from src/captions/presets.ts (ASS BGR hex colors)
+CAPTION_STYLES: Dict[str, Dict[str, object]] = {
+    "clean-minimal": {"primary": "&H00FAFAFA&", "active": "&H0047E0FD&", "outline": "&H0018181B&", "uppercase": False, "words_per_cue": 4},
+    "bold-amber": {"primary": "&H00FFFFFF&", "active": "&H000B9EF5&", "outline": "&H0009090B&", "uppercase": True, "words_per_cue": 3},
+    "neon-pill": {"primary": "&H00FCFAF8&", "active": "&H00EED322&", "outline": "&H00170602&", "uppercase": False, "words_per_cue": 4},
+    "kinetic-pop": {"primary": "&H00FFFFFF&", "active": "&H008571FB&", "outline": "&H00000000&", "uppercase": True, "words_per_cue": 2},
+    "studio-box": {"primary": "&H00F5F4F4&", "active": "&H0099D334&", "outline": "&H0009090B&", "uppercase": False, "words_per_cue": 4},
+    "editorial-mono": {"primary": "&H00FFFFFF&", "active": "&H0047E0FD&", "outline": "&H0009090B&", "uppercase": True, "words_per_cue": 3},
+}
+
+
+class _TransliteratedList(BaseModel):
+    words: List[str]
+
+
+def has_devanagari(words: Sequence[WordTimestamp]) -> bool:
+    return any(_DEVANAGARI_RE.search(w.text) for w in words)
+
+
+def transliterate_words_to_roman(
+    words: Sequence[WordTimestamp],
+    api_key: Optional[str] = None,
+) -> List[WordTimestamp]:
+    """Transliterate Devanagari words 1:1 into Roman Hinglish while preserving timestamps."""
+    if not words or not has_devanagari(words):
+        return list(words)
+
+    key = api_key or os.getenv("GEMINI_API_KEY")
+    if not key:
+        logger.warning("GEMINI_API_KEY missing; keeping native Devanagari captions.")
+        return list(words)
+
+    # Batch in chunks of 120 words to keep 1:1 alignment rock-solid
+    client = genai.Client(api_key=key)
+    models = [
+        os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        "gemini-3.5-flash",
+        "gemini-3.8-flash",
+    ]
+    out: List[WordTimestamp] = []
+    batch_size = 120
+
+    for start_i in range(0, len(words), batch_size):
+        batch = words[start_i : start_i + batch_size]
+        raw_list = [w.text for w in batch]
+        prompt = (
+            f"Transliterate each of the {len(raw_list)} items below into natural Roman Hinglish "
+            "(keep English words, numbers, and trailing punctuation as-is). "
+            f"You MUST return a JSON object with 'words' having EXACTLY {len(raw_list)} strings in the same order.\n\n"
+            + "\n".join(f"{idx}: {txt}" for idx, txt in enumerate(raw_list))
+        )
+        translated: Optional[List[str]] = None
+        for m in dict.fromkeys(models):
+            try:
+                resp = client.models.generate_content(
+                    model=m,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.1,
+                        response_mime_type="application/json",
+                        response_schema=_TransliteratedList,
+                    ),
+                )
+                parsed = resp.parsed
+                cand = parsed.words if isinstance(parsed, _TransliteratedList) else _TransliteratedList.model_validate_json(resp.text).words
+                if len(cand) == len(batch):
+                    translated = cand
+                    break
+            except Exception as exc:
+                logger.debug("Roman transliteration attempt failed on %s: %s", m, exc)
+
+        if translated is None:
+            logger.warning("Roman transliteration alignment failed for batch; keeping native text for this batch.")
+            out.extend(batch)
+        else:
+            for orig, rom in zip(batch, translated):
+                out.append(
+                    WordTimestamp(
+                        text=rom.strip() or orig.text,
+                        start=orig.start,
+                        end=orig.end,
+                        probability=orig.probability,
+                    )
+                )
+    return out
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -91,10 +185,18 @@ def generate_ass_subtitles(
     words: Sequence[WordTimestamp],
     ass_path: Path,
     font_name: str = DEFAULT_FONT_NAME,
+    style_id: str = "clean-minimal",
     play_res_x: int = 1080,
     play_res_y: int = 1920,
 ) -> Path:
-    """Write an ASS subtitle file with word-by-word yellow active highlighting."""
+    """Write an ASS subtitle file with word-by-word active highlighting."""
+    style = CAPTION_STYLES.get(style_id, CAPTION_STYLES["clean-minimal"])
+    primary_col = str(style["primary"])
+    active_col = str(style["active"])
+    outline_col = str(style["outline"])
+    uppercase = bool(style["uppercase"])
+    words_per_cue = int(style["words_per_cue"])
+
     # Safe margins: ~8% horizontal, ~19% bottom (from src/captions/presets.ts)
     margin_lr = int(play_res_x * 0.08)
     margin_v = int(play_res_y * 0.19)
@@ -111,13 +213,13 @@ def generate_ass_subtitles(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{font_name},{font_size},{COLOR_WHITE},{COLOR_YELLOW},{COLOR_OUTLINE},{COLOR_SHADOW},"
+        f"Style: Default,{font_name},{font_size},{primary_col},{active_col},{outline_col},{COLOR_SHADOW},"
         f"-1,0,0,0,100,100,0,0,1,5,2,2,{margin_lr},{margin_lr},{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
 
-    cues = _group_words_into_cues(words)
+    cues = _group_words_into_cues(words, max_words_per_cue=words_per_cue)
     events: List[str] = []
 
     for cue in cues:
@@ -130,11 +232,14 @@ def generate_ass_subtitles(
 
             parts: List[str] = []
             for j, w in enumerate(cue):
-                token = _escape_ass_text(w.text.strip())
+                raw_tok = w.text.strip()
+                if uppercase:
+                    raw_tok = raw_tok.upper()
+                token = _escape_ass_text(raw_tok)
                 if not token:
                     continue
                 if j == idx:
-                    parts.append(f"{{\\c{COLOR_YELLOW}}}{token}{{\\c{COLOR_WHITE}}}")
+                    parts.append(f"{{\\c{active_col}}}{token}{{\\c{primary_col}}}")
                 else:
                     parts.append(token)
 

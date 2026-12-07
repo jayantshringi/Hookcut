@@ -1,6 +1,4 @@
-import { useState } from 'react';
-import { Shield, Trash2, X } from 'lucide-react';
-import { clearCachedTranscripts } from '../transcribe/transcriptCache';
+import { Shield, X } from 'lucide-react';
 
 interface LegalModalProps {
   openTab: 'privacy' | 'terms' | null;
@@ -9,15 +7,7 @@ interface LegalModalProps {
 }
 
 export function LegalModal({ openTab, onClose, onSwitchTab }: LegalModalProps) {
-  const [cleared, setCleared] = useState(false);
-
   if (!openTab) return null;
-
-  const handleClearCache = async () => {
-    await clearCachedTranscripts();
-    setCleared(true);
-    setTimeout(() => setCleared(false), 2000);
-  };
 
   return (
     <div
@@ -77,24 +67,10 @@ export function LegalModal({ openTab, onClose, onSwitchTab }: LegalModalProps) {
               <code>yt-dlp</code> bridge.
             </p>
             <p>
-              <strong>On-device caching:</strong> AI model weights (Whisper, Qwen/SmolLM, MediaPipe)
-              are downloaded directly from public CDNs into your browser&apos;s Cache API, and
-              generated transcripts are cached locally in IndexedDB to speed up re-runs.
+              <strong>Local backend:</strong> Videos, transcripts, and rendered clips are stored
+              locally on your machine under <code>cache/</code> and <code>output/</code>. Only
+              transcript text is sent to Gemini for viral clip selection.
             </p>
-            <p>
-              <strong>No accounts, no tracking:</strong> Hookcut requires no login, no API keys,
-              and embeds zero analytics or ad trackers.
-            </p>
-            <div className="pt-2">
-              <button
-                type="button"
-                onClick={handleClearCache}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5 text-rose-400" />
-                {cleared ? 'Local Transcript Cache Cleared' : 'Clear Cached Transcripts'}
-              </button>
-            </div>
           </div>
         ) : (
           <div className="space-y-3 text-xs text-zinc-300 leading-relaxed">
