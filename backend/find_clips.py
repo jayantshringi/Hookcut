@@ -20,11 +20,14 @@ from backend.models import (
 
 logger = logging.getLogger("hookcut.find_clips")
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 FALLBACK_MODELS = [
     GEMINI_MODEL,
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
 ]
 TWO_HOURS_SEC = 2 * 3600
@@ -203,7 +206,7 @@ def _call_gemini_with_retry(
     system_prompt: str,
     transcript_text: str,
     language_hint: str,
-    max_retries: int = 3,
+    max_retries: int = 6,
 ) -> List[ClipCandidate]:
     user_prompt = (
         f"Detected language: {language_hint}\n"
@@ -236,7 +239,7 @@ def _call_gemini_with_retry(
             last_err = exc
             logger.warning("Gemini call failed on %s (attempt %d/%d): %s", model_name, attempt, max_retries, exc)
             if attempt < max_retries:
-                time.sleep(2 * attempt)
+                time.sleep(min(5, 2 * attempt))
 
     raise RuntimeError(f"Gemini clip selection failed after {max_retries} attempts: {last_err}")
 

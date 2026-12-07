@@ -64,9 +64,11 @@ def transliterate_words_to_roman(
     # Batch in chunks of 120 words to keep 1:1 alignment rock-solid
     client = genai.Client(api_key=key)
     models = [
-        os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
         "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
+        "gemini-3.7-flash",
     ]
     out: List[WordTimestamp] = []
     batch_size = 120
