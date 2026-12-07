@@ -278,8 +278,12 @@ export function App() {
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
             <div className="flex items-center justify-between gap-3">
               <div>
-                <p className="text-sm font-medium text-zinc-100">
-                  {submitError ? 'Error' : job?.video_title || 'Processing job'}
+                <p className={`text-sm font-medium ${submitError || job?.status === 'failed' ? 'text-rose-300' : 'text-zinc-100'}`}>
+                  {submitError
+                    ? 'Error'
+                    : job?.status === 'failed'
+                      ? (job.video_title ? `${job.video_title} — Failed` : 'Job failed')
+                      : job?.video_title || 'Processing job'}
                 </p>
                 <p className="text-xs text-zinc-400 mt-0.5">
                   {submitError || job?.error || job?.step}

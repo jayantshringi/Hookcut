@@ -142,6 +142,11 @@ def download_video(
         "noplaylist": True,
         "quiet": False,
         "no_warnings": True,
+        "retries": 10,
+        "fragment_retries": 10,
+        "continuedl": True,
+        "socket_timeout": 30,
+        "http_chunk_size": 10 * 1024 * 1024,
     }
     if insecure:
         dl_opts["nocheckcertificate"] = True
@@ -149,11 +154,18 @@ def download_video(
         dl_opts["cookiesfrombrowser"] = (cookies_from_browser,)
 
     print(f"[download] Downloading '{title}' ({duration_sec:.0f}s)...")
-    try:
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            ydl.download([url])
-    except yt_dlp.utils.DownloadError as exc:
-        raise RuntimeError(_classify_ytdlp_error(str(exc))) from exc
+    for attempt in range(1, 4):
+        try:
+            with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                ydl.download([url])
+            break
+        except yt_dlp.utils.DownloadError as exc:
+            msg = str(exc)
+            is_transient = "bytes read" in msg.lower() or "timed out" in msg.lower() or "connection" in msg.lower()
+            if is_transient and attempt < 3:
+                print(f"[download] Transient network drop (attempt {attempt}/3), resuming...")
+                continue
+            raise RuntimeError(_classify_ytdlp_error(msg)) from exc
 
     if not out_mp4.exists():
         # Fallback if yt-dlp merged into another container
