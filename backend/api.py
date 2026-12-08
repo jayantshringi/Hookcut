@@ -1,4 +1,4 @@
-"""FastAPI backend server for Hookcut (Step 3)."""
+"""FastAPI backend server for Hookcut (Step 3 + optimizations)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ import os
 import queue
 import tempfile
 import threading
+import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -20,13 +22,12 @@ from pydantic import BaseModel, Field
 
 from backend.captions import (
     CAPTION_STYLES,
-    burn_captions,
     extract_clip_words,
     generate_ass_subtitles,
     has_devanagari,
-    transliterate_words_to_roman,
+    transliterate_clips_words_to_roman,
 )
-from backend.cut import cut_clip, find_ffmpeg
+from backend.cut import find_ffmpeg
 from backend.download import download_video
 from backend.export import (
     build_clip_metadata_entry,
@@ -35,7 +36,7 @@ from backend.export import (
     write_metadata,
 )
 from backend.find_clips import find_clips
-from backend.reframe import reframe_to_vertical
+from backend.reframe import render_vertical_clip
 from backend.transcribe import transcribe_video
 
 load_dotenv()
@@ -112,14 +113,20 @@ def _run_job(job_id: str) -> None:
         _update_job(job_id, status="cancelled", step="Cancelled", percent=0)
         return
 
+    t_total_start = time.perf_counter()
+    timings: Dict[str, float] = {}
+
     try:
+        t0 = time.perf_counter()
         _update_job(job_id, status="running", step="Downloading video", percent=10)
         dl = download_video(req["url"], insecure=bool(req.get("insecure", False)))
-        _update_job(job_id, video_title=dl.title, step="Transcribing audio", percent=25)
+        timings["download_sec"] = round(time.perf_counter() - t0, 2)
+        _update_job(job_id, video_title=dl.title, step="Transcribing audio", percent=25, timings=dict(timings))
         if _is_cancelled(job_id):
             _update_job(job_id, status="cancelled", step="Cancelled")
             return
 
+        t0 = time.perf_counter()
         lang_arg = req.get("language") or "auto"
         transcript = transcribe_video(
             dl.video_path,
@@ -128,12 +135,15 @@ def _run_job(job_id: str) -> None:
             model_size=req.get("model", "small"),
             language=lang_arg,
         )
-        _update_job(job_id, language=transcript.language, step="Finding viral clips", percent=45)
+        timings["transcribe_sec"] = round(time.perf_counter() - t0, 2)
+        _update_job(job_id, language=transcript.language, step="Finding viral clips", percent=45, timings=dict(timings))
         if _is_cancelled(job_id):
             _update_job(job_id, status="cancelled", step="Cancelled")
             return
 
+        t0 = time.perf_counter()
         clips = find_clips(transcript, target_clips=int(req.get("clips", 8)))
+        timings["gemini_sec"] = round(time.perf_counter() - t0, 2)
         if not clips:
             raise RuntimeError("No valid 30-90s clips were found in this video.")
 
@@ -144,13 +154,19 @@ def _run_job(job_id: str) -> None:
         if style_id not in CAPTION_STYLES:
             style_id = "clean-minimal"
 
+        per_clip_words = [extract_clip_words(transcript.words, c.start, c.end) for c in clips]
+        if resolved_script == "roman" and any(has_devanagari(cw) for cw in per_clip_words):
+            _update_job(job_id, step="Transliterating captions to Roman Hinglish", percent=48)
+            per_clip_words = transliterate_clips_words_to_roman(per_clip_words)
+
         out_dir = get_video_output_dir(dl.title)
         exported_entries: List[Dict[str, Any]] = []
+        t_render_start = time.perf_counter()
 
         with tempfile.TemporaryDirectory(prefix="hookcut_api_") as work_str:
             work_dir = Path(work_str)
             total = len(clips)
-            for idx, clip in enumerate(clips, start=1):
+            for idx, (clip, clip_words) in enumerate(zip(clips, per_clip_words), start=1):
                 if _is_cancelled(job_id):
                     _update_job(job_id, status="cancelled", step="Cancelled")
                     return
@@ -159,27 +175,25 @@ def _run_job(job_id: str) -> None:
                     job_id,
                     step=f"Rendering clip {idx}/{total}: {clip.title[:36]}",
                     percent=pct,
+                    timings=dict(timings),
                 )
                 try:
-                    raw_cut = work_dir / f"cut_{idx:02d}.mp4"
-                    reframed = work_dir / f"reframed_{idx:02d}.mp4"
-                    ass_path = work_dir / f"subs_{idx:02d}.ass"
-                    captioned = work_dir / f"captioned_{idx:02d}.mp4"
-
-                    cut_clip(dl.video_path, clip.start, clip.end, raw_cut)
-                    reframe_to_vertical(raw_cut, reframed)
-
-                    clip_words = extract_clip_words(transcript.words, clip.start, clip.end)
+                    ass_path = None
                     if clip_words:
-                        if resolved_script == "roman" and has_devanagari(clip_words):
-                            clip_words = transliterate_words_to_roman(clip_words)
+                        ass_path = work_dir / f"subs_{idx:02d}.ass"
                         generate_ass_subtitles(clip_words, ass_path, style_id=style_id)
-                        burn_captions(reframed, ass_path, captioned)
-                        final_src = captioned
-                    else:
-                        final_src = reframed
 
-                    dest_path = export_clip_file(final_src, out_dir, idx)
+                    rendered = work_dir / f"clip_{idx:02d}.mp4"
+                    render_vertical_clip(
+                        source_video=dl.video_path,
+                        start=clip.start,
+                        end=clip.end,
+                        output_path=rendered,
+                        ass_path=ass_path,
+                        normalize_audio=True,
+                    )
+
+                    dest_path = export_clip_file(rendered, out_dir, idx)
                     entry = build_clip_metadata_entry(clip, dest_path.name, idx)
                     exported_entries.append(entry)
                     _update_job(job_id, clips=list(exported_entries), output_dir=str(out_dir))
@@ -188,6 +202,9 @@ def _run_job(job_id: str) -> None:
 
         if not exported_entries:
             raise RuntimeError("All candidate clips failed during processing.")
+
+        timings["render_sec"] = round(time.perf_counter() - t_render_start, 2)
+        timings["total_sec"] = round(time.perf_counter() - t_total_start, 2)
 
         write_metadata(
             out_dir=out_dir,
@@ -203,10 +220,11 @@ def _run_job(job_id: str) -> None:
             percent=100,
             clips=exported_entries,
             output_dir=str(out_dir),
+            timings=timings,
         )
     except Exception as exc:
         logger.exception("Job %s failed", job_id)
-        _update_job(job_id, status="failed", step="Failed", error=str(exc))
+        _update_job(job_id, status="failed", step="Failed", error=str(exc), timings=timings)
 
 
 def _worker_loop() -> None:
@@ -242,11 +260,23 @@ def health() -> Dict[str, Any]:
     }
 
 
+@app.get("/api/jobs")
+def list_jobs(limit: int = 12) -> List[Dict[str, Any]]:
+    with _jobs_lock:
+        items = [
+            {k: v for k, v in job.items() if k != "request"}
+            for job in _jobs.values()
+        ]
+    items.sort(key=lambda j: j.get("created_at") or "", reverse=True)
+    return items[: max(1, min(50, limit))]
+
+
 @app.post("/api/jobs")
 def create_job(req: CreateJobRequest) -> Dict[str, str]:
     job_id = uuid.uuid4().hex[:12]
     job = {
         "job_id": job_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "status": "queued",
         "step": "Queued",
         "percent": 0,
@@ -254,6 +284,7 @@ def create_job(req: CreateJobRequest) -> Dict[str, str]:
         "language": None,
         "output_dir": None,
         "error": None,
+        "timings": {},
         "clips": [],
         "request": req.model_dump(),
     }

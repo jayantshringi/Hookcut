@@ -48,20 +48,25 @@ def has_devanagari(words: Sequence[WordTimestamp]) -> bool:
     return any(_DEVANAGARI_RE.search(w.text) for w in words)
 
 
-def transliterate_words_to_roman(
-    words: Sequence[WordTimestamp],
+def transliterate_clips_words_to_roman(
+    clips_words: Sequence[Sequence[WordTimestamp]],
     api_key: Optional[str] = None,
-) -> List[WordTimestamp]:
-    """Transliterate Devanagari words 1:1 into Roman Hinglish while preserving timestamps."""
-    if not words or not has_devanagari(words):
-        return list(words)
+) -> List[List[WordTimestamp]]:
+    """Batch-transliterate multiple clips' Devanagari words 1:1 into Roman Hinglish."""
+    flat: List[WordTimestamp] = []
+    lengths: List[int] = []
+    for cw in clips_words:
+        lengths.append(len(cw))
+        flat.extend(cw)
+
+    if not flat or not has_devanagari(flat):
+        return [list(cw) for cw in clips_words]
 
     key = api_key or os.getenv("GEMINI_API_KEY")
     if not key:
         logger.warning("GEMINI_API_KEY missing; keeping native Devanagari captions.")
-        return list(words)
+        return [list(cw) for cw in clips_words]
 
-    # Batch in chunks of 120 words to keep 1:1 alignment rock-solid
     client = genai.Client(api_key=key)
     models = [
         os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
@@ -70,11 +75,11 @@ def transliterate_words_to_roman(
         "gemini-3.8-flash",
         "gemini-3.7-flash",
     ]
-    out: List[WordTimestamp] = []
-    batch_size = 120
+    out_flat: List[WordTimestamp] = []
+    batch_size = 240
 
-    for start_i in range(0, len(words), batch_size):
-        batch = words[start_i : start_i + batch_size]
+    for start_i in range(0, len(flat), batch_size):
+        batch = flat[start_i : start_i + batch_size]
         raw_list = [w.text for w in batch]
         prompt = (
             f"Transliterate each of the {len(raw_list)} items below into natural Roman Hinglish "
@@ -95,7 +100,11 @@ def transliterate_words_to_roman(
                     ),
                 )
                 parsed = resp.parsed
-                cand = parsed.words if isinstance(parsed, _TransliteratedList) else _TransliteratedList.model_validate_json(resp.text).words
+                cand = (
+                    parsed.words
+                    if isinstance(parsed, _TransliteratedList)
+                    else _TransliteratedList.model_validate_json(resp.text).words
+                )
                 if len(cand) == len(batch):
                     translated = cand
                     break
@@ -103,11 +112,11 @@ def transliterate_words_to_roman(
                 logger.debug("Roman transliteration attempt failed on %s: %s", m, exc)
 
         if translated is None:
-            logger.warning("Roman transliteration alignment failed for batch; keeping native text for this batch.")
-            out.extend(batch)
+            logger.warning("Roman transliteration alignment failed for batch; keeping native text.")
+            out_flat.extend(batch)
         else:
             for orig, rom in zip(batch, translated):
-                out.append(
+                out_flat.append(
                     WordTimestamp(
                         text=rom.strip() or orig.text,
                         start=orig.start,
@@ -115,7 +124,21 @@ def transliterate_words_to_roman(
                         probability=orig.probability,
                     )
                 )
-    return out
+
+    result: List[List[WordTimestamp]] = []
+    cursor = 0
+    for ln in lengths:
+        result.append(out_flat[cursor : cursor + ln])
+        cursor += ln
+    return result
+
+
+def transliterate_words_to_roman(
+    words: Sequence[WordTimestamp],
+    api_key: Optional[str] = None,
+) -> List[WordTimestamp]:
+    """Transliterate Devanagari words 1:1 into Roman Hinglish while preserving timestamps."""
+    return transliterate_clips_words_to_roman([words], api_key=api_key)[0]
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -256,6 +279,15 @@ def generate_ass_subtitles(
     return ass_path
 
 
+def build_ass_filter(ass_path: Path, fonts_dir: Path = FONTS_DIR) -> str:
+    """Build an ffmpeg -vf ass=... filter string with Windows-safe path escaping."""
+    ass_escaped = _escape_ffmpeg_filter_path(ass_path)
+    if fonts_dir.exists() and any(fonts_dir.glob("*.ttf")):
+        fonts_escaped = _escape_ffmpeg_filter_path(fonts_dir)
+        return f"ass='{ass_escaped}':fontsdir='{fonts_escaped}'"
+    return f"ass='{ass_escaped}'"
+
+
 def burn_captions(
     video_path: Path,
     ass_path: Path,
@@ -265,13 +297,7 @@ def burn_captions(
     """Burn ASS subtitles into video_path using ffmpeg."""
     ffmpeg = find_ffmpeg()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    ass_escaped = _escape_ffmpeg_filter_path(ass_path)
-    if fonts_dir.exists() and any(fonts_dir.glob("*.ttf")):
-        fonts_escaped = _escape_ffmpeg_filter_path(fonts_dir)
-        vf = f"ass='{ass_escaped}':fontsdir='{fonts_escaped}'"
-    else:
-        vf = f"ass='{ass_escaped}'"
+    vf = build_ass_filter(ass_path, fonts_dir=fonts_dir)
 
     cmd = [
         ffmpeg,

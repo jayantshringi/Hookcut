@@ -16,6 +16,7 @@ import {
   createJob,
   fetchHealth,
   fetchJob,
+  fetchRecentJobs,
   type ClipItem,
   type HealthResponse,
   type JobStatusResponse,
@@ -56,6 +57,7 @@ export function App() {
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [recentJobs, setRecentJobs] = useState<JobStatusResponse[]>([]);
   const [jobId, setJobId] = useState<string | null>(null);
   const [job, setJob] = useState<JobStatusResponse | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -73,6 +75,15 @@ export function App() {
           gemini_api_key: false,
         });
       });
+    fetchRecentJobs()
+      .then((items) => {
+        setRecentJobs(items);
+        if (!jobId && items.length > 0) {
+          const latestWithClips = items.find((j) => j.clips.length > 0) ?? items[0]!;
+          setJob(latestWithClips);
+        }
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -85,6 +96,8 @@ export function App() {
         setJob(data);
         if (data.status === 'queued' || data.status === 'running') {
           timer = setTimeout(poll, 1500);
+        } else {
+          void fetchRecentJobs().then(setRecentJobs).catch(() => undefined);
         }
       } catch (err) {
         if (!active) return;
@@ -290,6 +303,11 @@ export function App() {
                 </p>
               </div>
               <div className="flex items-center gap-3">
+                {job?.status === 'completed' && job.timings?.total_sec !== undefined && (
+                  <span className="font-mono text-xs text-emerald-300">
+                    {job.timings.total_sec.toFixed(1)}s total
+                  </span>
+                )}
                 {job && <span className="font-mono text-xs text-amber-400">{job.percent}%</span>}
                 {isRunning && (
                   <button
@@ -335,6 +353,34 @@ export function App() {
               </>
             )}
           </section>
+        )}
+
+        {recentJobs.length > 0 && !isRunning && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-zinc-500">Recent:</span>
+            {recentJobs.slice(0, 6).map((rj) => {
+              const active = job?.job_id === rj.job_id;
+              return (
+                <button
+                  key={rj.job_id}
+                  type="button"
+                  onClick={() => {
+                    setSubmitError(null);
+                    setJobId(rj.job_id);
+                    setJob(rj);
+                  }}
+                  className={`max-w-[220px] truncate rounded-lg border px-2.5 py-1 transition cursor-pointer ${
+                    active
+                      ? 'border-amber-500/60 bg-amber-500/10 text-amber-200'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                  }`}
+                  title={rj.video_title || rj.job_id}
+                >
+                  {rj.video_title || rj.job_id} ({rj.clips.length})
+                </button>
+              );
+            })}
+          </div>
         )}
 
         {job && job.clips.length > 0 && (

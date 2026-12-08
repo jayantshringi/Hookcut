@@ -14,13 +14,11 @@ from dotenv import load_dotenv
 
 from backend.captions import (
     CAPTION_STYLES,
-    burn_captions,
     extract_clip_words,
     generate_ass_subtitles,
     has_devanagari,
-    transliterate_words_to_roman,
+    transliterate_clips_words_to_roman,
 )
-from backend.cut import cut_clip
 from backend.download import download_video
 from backend.export import (
     build_clip_metadata_entry,
@@ -29,8 +27,8 @@ from backend.export import (
     write_metadata,
 )
 from backend.find_clips import find_clips
-from backend.models import ClipCandidate
-from backend.reframe import reframe_to_vertical
+from backend.models import ClipCandidate, WordTimestamp
+from backend.reframe import render_vertical_clip
 from backend.transcribe import transcribe_video
 
 logging.basicConfig(
@@ -123,11 +121,18 @@ def run_pipeline(
         )
         return None
 
-    # Default caption_script to 'roman' for Hindi/Hinglish videos, 'native' otherwise
     resolved_script = caption_script
     if resolved_script == "auto":
         resolved_script = "roman" if (transcript.language == "hi" or has_devanagari(transcript.words)) else "native"
     logger.info("Caption script: %s (style=%s)", resolved_script, caption_style)
+
+    # Pre-extract words for all clips and batch-transliterate if needed (1 Gemini call instead of N)
+    per_clip_words: List[List[WordTimestamp]] = [
+        extract_clip_words(transcript.words, c.start, c.end) for c in clips
+    ]
+    if resolved_script == "roman" and any(has_devanagari(cw) for cw in per_clip_words):
+        logger.info("Batch-transliterating captions to Roman Hinglish...")
+        per_clip_words = transliterate_clips_words_to_roman(per_clip_words)
 
     out_dir = get_video_output_dir(dl.title)
     exported_entries: List[Dict[str, Any]] = []
@@ -136,10 +141,10 @@ def run_pipeline(
     with tempfile.TemporaryDirectory(prefix="hookcut_work_") as work_str:
         work_dir = Path(work_str)
 
-        for idx, clip in enumerate(clips, start=1):
+        for idx, (clip, clip_words) in enumerate(zip(clips, per_clip_words), start=1):
             dur = clip.end - clip.start
             logger.info(
-                "[4-6/7] Processing clip %d/%d: '%s' (%.1fs–%.1fs, %.1fs, score=%d)",
+                "[4-6/7] Rendering clip %d/%d (1-pass): '%s' (%.1fs–%.1fs, %.1fs, score=%d)",
                 idx,
                 len(clips),
                 clip.title,
@@ -149,27 +154,24 @@ def run_pipeline(
                 clip.viral_score,
             )
             try:
-                raw_cut = work_dir / f"cut_{idx:02d}.mp4"
-                reframed = work_dir / f"reframed_{idx:02d}.mp4"
-                ass_path = work_dir / f"subs_{idx:02d}.ass"
-                captioned = work_dir / f"captioned_{idx:02d}.mp4"
-
-                cut_clip(dl.video_path, clip.start, clip.end, raw_cut)
-                reframe_to_vertical(raw_cut, reframed)
-
-                clip_words = extract_clip_words(transcript.words, clip.start, clip.end)
+                ass_path: Optional[Path] = None
                 if clip_words:
-                    if resolved_script == "roman" and has_devanagari(clip_words):
-                        logger.info("Transliterating clip %d captions to Roman Hinglish...", idx)
-                        clip_words = transliterate_words_to_roman(clip_words)
+                    ass_path = work_dir / f"subs_{idx:02d}.ass"
                     generate_ass_subtitles(clip_words, ass_path, style_id=caption_style)
-                    burn_captions(reframed, ass_path, captioned)
-                    final_src = captioned
                 else:
-                    logger.warning("No words found for clip %d; exporting without captions", idx)
-                    final_src = reframed
+                    logger.warning("No words found for clip %d; rendering without captions", idx)
 
-                dest_path = export_clip_file(final_src, out_dir, idx)
+                rendered = work_dir / f"clip_{idx:02d}.mp4"
+                render_vertical_clip(
+                    source_video=dl.video_path,
+                    start=clip.start,
+                    end=clip.end,
+                    output_path=rendered,
+                    ass_path=ass_path,
+                    normalize_audio=True,
+                )
+
+                dest_path = export_clip_file(rendered, out_dir, idx)
                 exported_entries.append(build_clip_metadata_entry(clip, dest_path.name, idx))
                 logger.info("Saved %s", dest_path)
             except Exception as exc:

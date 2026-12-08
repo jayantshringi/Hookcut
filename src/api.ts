@@ -13,12 +13,14 @@ export interface ClipItem {
 
 export interface JobStatusResponse {
   job_id: string;
+  created_at?: string;
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   step: string;
   percent: number;
   video_title: string | null;
   language: string | null;
   error: string | null;
+  timings?: Record<string, number>;
   clips: ClipItem[];
 }
 
@@ -61,6 +63,12 @@ export async function fetchJob(jobId: string): Promise<JobStatusResponse> {
   const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
   if (!res.ok) throw new Error(`Failed to fetch job (${res.status})`);
   return res.json() as Promise<JobStatusResponse>;
+}
+
+export async function fetchRecentJobs(): Promise<JobStatusResponse[]> {
+  const res = await fetch('/api/jobs');
+  if (!res.ok) return [];
+  return res.json() as Promise<JobStatusResponse[]>;
 }
 
 export async function cancelJob(jobId: string): Promise<void> {
