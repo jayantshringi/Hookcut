@@ -78,7 +78,7 @@ export function App() {
     fetchRecentJobs()
       .then((items) => {
         setRecentJobs(items);
-        if (!jobId && items.length > 0) {
+        if (items.length > 0) {
           const latestWithClips = items.find((j) => j.clips.length > 0) ?? items[0]!;
           setJob(latestWithClips);
         }

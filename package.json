@@ -12,7 +12,7 @@
     "preview": "vite preview",
     "lint": "eslint .",
     "typecheck": "tsc -b --noEmit",
-    "test": "vitest run"
+    "test": "pytest tests/python -v"
   },
   "dependencies": {
     "lucide-react": "^1.79.0",
