@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, python-backend]
   pull_request:
     branches: [main]
 
@@ -21,8 +21,20 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install dependencies
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install Node dependencies
         run: npm ci
+
+      - name: Install system libs for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libglib2.0-0
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
 
       - name: Lint
         run: npm run lint
@@ -30,11 +42,8 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Unit tests
-        run: npm test
-
-      - name: Scoring eval smoke check
-        run: npm run eval
+      - name: Python unit tests
+        run: python -m pytest tests/python -v
 
       - name: Production build
         run: npm run build

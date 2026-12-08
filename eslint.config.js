@@ -5,7 +5,7 @@ import reactRefresh from 'eslint-plugin-react-refresh';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['dist', 'coverage', 'playwright-report', 'test-results'] },
+  { ignores: ['dist', 'coverage', 'playwright-report', 'test-results', 'venv', '.venv', 'cache', 'output'] },
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     files: ['**/*.{ts,tsx}'],
@@ -13,7 +13,6 @@ export default tseslint.config(
       ecmaVersion: 2022,
       globals: {
         ...globals.browser,
-        ...globals.worker,
       },
     },
     plugins: {
