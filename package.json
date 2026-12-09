@@ -1,8 +1,8 @@
 {
   "name": "hookcut",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
-  "description": "100% free, open-source, browser-only AI video repurposer turning long videos into 9:16 shorts with animated captions.",
+  "description": "Turn YouTube videos into 9:16 viral Shorts with word-by-word captions (English, Hindi, Hinglish).",
   "type": "module",
   "license": "MIT",
   "scripts": {
