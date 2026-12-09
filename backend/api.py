@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.captions import (
@@ -64,6 +65,10 @@ class CreateJobRequest(BaseModel):
     caption_script: str = Field(default="auto")
     caption_style: str = Field(default="clean-minimal")
     insecure: bool = Field(default=False)
+
+
+class ConfigUpdateRequest(BaseModel):
+    gemini_api_key: str = Field(..., min_length=10)
 
 
 _jobs_lock = threading.Lock()
@@ -282,6 +287,25 @@ def health() -> Dict[str, Any]:
     }
 
 
+@app.post("/api/config")
+def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
+    key = req.gemini_api_key.strip()
+    if not key or key == "your_gemini_api_key_here":
+        raise HTTPException(status_code=400, detail="Please enter a valid Gemini API key.")
+
+    os.environ["GEMINI_API_KEY"] = key
+    env_path = Path(".env")
+    lines: List[str] = []
+    if env_path.exists():
+        lines = [
+            ln for ln in env_path.read_text(encoding="utf-8").splitlines()
+            if not ln.startswith("GEMINI_API_KEY=")
+        ]
+    lines.append(f"GEMINI_API_KEY={key}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return health()
+
+
 @app.get("/api/jobs")
 def list_jobs(limit: int = 12) -> List[Dict[str, Any]]:
     with _jobs_lock:
@@ -359,3 +383,8 @@ def get_clip(job_id: str, clip_num: int) -> FileResponse:
         media_type="video/mp4",
         filename=clip_path.name,
     )
+
+
+_DIST_DIR = Path("dist")
+if _DIST_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(_DIST_DIR), html=True), name="frontend")

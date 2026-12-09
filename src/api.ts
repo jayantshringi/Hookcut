@@ -46,6 +46,19 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return res.json() as Promise<HealthResponse>;
 }
 
+export async function saveGeminiKey(geminiApiKey: string): Promise<HealthResponse> {
+  const res = await fetch('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gemini_api_key: geminiApiKey }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || `Failed to save API key (${res.status})`);
+  }
+  return res.json() as Promise<HealthResponse>;
+}
+
 export async function createJob(payload: CreateJobPayload): Promise<{ job_id: string }> {
   const res = await fetch('/api/jobs', {
     method: 'POST',
