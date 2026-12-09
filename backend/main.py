@@ -7,6 +7,7 @@ import logging
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -28,7 +29,7 @@ from backend.export import (
 )
 from backend.find_clips import find_clips
 from backend.models import ClipCandidate, WordTimestamp
-from backend.reframe import render_vertical_clip
+from backend.reframe import get_face_detector, render_vertical_clip
 from backend.transcribe import transcribe_video
 
 logging.basicConfig(
@@ -73,8 +74,13 @@ def run_pipeline(
     t_total_start = time.perf_counter()
 
     t0 = time.perf_counter()
-    logger.info("[1/7] Downloading video from YouTube...")
-    dl = download_video(url, cookies_from_browser=cookies_from_browser, insecure=insecure)
+    logger.info("[1/7] Downloading %s from YouTube...", "audio" if dry_run else "video")
+    dl = download_video(
+        url,
+        cookies_from_browser=cookies_from_browser,
+        insecure=insecure,
+        audio_only=dry_run,
+    )
     t_download = time.perf_counter() - t0
     logger.info("Downloaded: %s (%.1fs) in %.1fs", dl.title, dl.duration_sec, t_download)
 
@@ -137,46 +143,57 @@ def run_pipeline(
     out_dir = get_video_output_dir(dl.title)
     exported_entries: List[Dict[str, Any]] = []
     t_render_start = time.perf_counter()
+    get_face_detector()
+
+    def _render_one(idx: int, clip: ClipCandidate, clip_words: List[WordTimestamp], work_dir: Path) -> Optional[Dict[str, Any]]:
+        dur = clip.end - clip.start
+        logger.info(
+            "[4-6/7] Rendering clip %d/%d (1-pass): '%s' (%.1fs–%.1fs, %.1fs, score=%d)",
+            idx,
+            len(clips),
+            clip.title,
+            clip.start,
+            clip.end,
+            dur,
+            clip.viral_score,
+        )
+        try:
+            ass_path: Optional[Path] = None
+            if clip_words:
+                ass_path = work_dir / f"subs_{idx:02d}.ass"
+                generate_ass_subtitles(clip_words, ass_path, style_id=caption_style)
+            else:
+                logger.warning("No words found for clip %d; rendering without captions", idx)
+
+            rendered = work_dir / f"clip_{idx:02d}.mp4"
+            render_vertical_clip(
+                source_video=dl.video_path,
+                start=clip.start,
+                end=clip.end,
+                output_path=rendered,
+                ass_path=ass_path,
+                normalize_audio=True,
+            )
+
+            dest_path = export_clip_file(rendered, out_dir, idx)
+            logger.info("Saved %s", dest_path)
+            return build_clip_metadata_entry(clip, dest_path.name, idx)
+        except Exception as exc:
+            logger.error("Clip %d ('%s') failed and will be skipped: %s", idx, clip.title, exc)
+            return None
 
     with tempfile.TemporaryDirectory(prefix="hookcut_work_") as work_str:
         work_dir = Path(work_str)
-
-        for idx, (clip, clip_words) in enumerate(zip(clips, per_clip_words), start=1):
-            dur = clip.end - clip.start
-            logger.info(
-                "[4-6/7] Rendering clip %d/%d (1-pass): '%s' (%.1fs–%.1fs, %.1fs, score=%d)",
-                idx,
-                len(clips),
-                clip.title,
-                clip.start,
-                clip.end,
-                dur,
-                clip.viral_score,
-            )
-            try:
-                ass_path: Optional[Path] = None
-                if clip_words:
-                    ass_path = work_dir / f"subs_{idx:02d}.ass"
-                    generate_ass_subtitles(clip_words, ass_path, style_id=caption_style)
-                else:
-                    logger.warning("No words found for clip %d; rendering without captions", idx)
-
-                rendered = work_dir / f"clip_{idx:02d}.mp4"
-                render_vertical_clip(
-                    source_video=dl.video_path,
-                    start=clip.start,
-                    end=clip.end,
-                    output_path=rendered,
-                    ass_path=ass_path,
-                    normalize_audio=True,
-                )
-
-                dest_path = export_clip_file(rendered, out_dir, idx)
-                exported_entries.append(build_clip_metadata_entry(clip, dest_path.name, idx))
-                logger.info("Saved %s", dest_path)
-            except Exception as exc:
-                logger.error("Clip %d ('%s') failed and will be skipped: %s", idx, clip.title, exc)
-                continue
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [
+                pool.submit(_render_one, idx, clip, clip_words, work_dir)
+                for idx, (clip, clip_words) in enumerate(zip(clips, per_clip_words), start=1)
+            ]
+            for fut in as_completed(futs):
+                entry = fut.result()
+                if entry is not None:
+                    exported_entries.append(entry)
+    exported_entries.sort(key=lambda e: int(e["index"]))
 
     if not exported_entries:
         raise RuntimeError("All candidate clips failed during processing.")

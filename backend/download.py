@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -69,28 +70,35 @@ def _classify_ytdlp_error(message: str) -> str:
     return f"yt-dlp download failed: {message}"
 
 
+def _js_runtimes() -> dict:
+    return {"node": {}} if shutil.which("node") else {}
+
+
 def download_video(
     url: str,
     cache_root: Path = Path("cache"),
     cookies_from_browser: Optional[str] = None,
     insecure: bool = False,
+    audio_only: bool = False,
 ) -> DownloadResult:
-    """Download the best MP4 + audio for a YouTube URL into cache/<video_id>/source.mp4."""
+    """Download <=1080p MP4 + audio (or audio-only for dry-run) into cache/<video_id>/."""
     cache_root.mkdir(parents=True, exist_ok=True)
     guessed_id = extract_video_id(url)
 
     if guessed_id:
         vid_dir = cache_root / guessed_id
         cached_mp4 = vid_dir / "source.mp4"
+        cached_audio = vid_dir / "audio.m4a"
         cached_info = vid_dir / "info.json"
-        if cached_mp4.exists() and cached_info.exists():
+        cached_target = cached_mp4 if cached_mp4.exists() else (cached_audio if audio_only and cached_audio.exists() else None)
+        if cached_target and cached_info.exists():
             info = json.loads(cached_info.read_text(encoding="utf-8"))
-            print(f"[download] Using cached video: {cached_mp4}")
+            print(f"[download] Using cached media: {cached_target}")
             return DownloadResult(
                 video_id=guessed_id,
                 title=info.get("title", guessed_id),
                 duration_sec=float(info.get("duration", 0.0)),
-                video_path=cached_mp4,
+                video_path=cached_target,
                 cache_dir=vid_dir,
             )
 
@@ -100,6 +108,9 @@ def download_video(
         "skip_download": True,
         "noplaylist": True,
     }
+    js_rt = _js_runtimes()
+    if js_rt:
+        probe_opts["js_runtimes"] = js_rt
     if cookies_from_browser:
         probe_opts["cookiesfrombrowser"] = (cookies_from_browser,)
     if insecure:
@@ -118,42 +129,55 @@ def download_video(
     vid_dir = cache_root / video_id
     vid_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = vid_dir / "source.mp4"
+    out_audio = vid_dir / "audio.m4a"
     info_path = vid_dir / "info.json"
 
-    if out_mp4.exists():
+    cached_target = out_mp4 if out_mp4.exists() else (out_audio if audio_only and out_audio.exists() else None)
+    if cached_target:
         info_path.write_text(
             json.dumps({"id": video_id, "title": title, "duration": duration_sec}, indent=2),
             encoding="utf-8",
         )
-        print(f"[download] Using cached video: {out_mp4}")
+        print(f"[download] Using cached media: {cached_target}")
         return DownloadResult(
             video_id=video_id,
             title=title,
             duration_sec=duration_sec,
-            video_path=out_mp4,
+            video_path=cached_target,
             cache_dir=vid_dir,
         )
 
+    if audio_only:
+        fmt = "ba[ext=m4a]/ba/b"
+        outtmpl = str(vid_dir / "audio.%(ext)s")
+    else:
+        fmt = "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b"
+        outtmpl = str(vid_dir / "source.%(ext)s")
+
     dl_opts: dict = {
-        "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-        "merge_output_format": "mp4",
-        "outtmpl": str(vid_dir / "source.%(ext)s"),
+        "format": fmt,
+        "outtmpl": outtmpl,
         "ffmpeg_location": str(Path(find_ffmpeg()).parent),
         "noplaylist": True,
         "quiet": False,
         "no_warnings": True,
         "retries": 10,
         "fragment_retries": 10,
+        "concurrent_fragment_downloads": 8,
         "continuedl": True,
         "socket_timeout": 30,
         "http_chunk_size": 10 * 1024 * 1024,
     }
+    if not audio_only:
+        dl_opts["merge_output_format"] = "mp4"
+    if js_rt:
+        dl_opts["js_runtimes"] = js_rt
     if insecure:
         dl_opts["nocheckcertificate"] = True
     if cookies_from_browser:
         dl_opts["cookiesfrombrowser"] = (cookies_from_browser,)
 
-    print(f"[download] Downloading '{title}' ({duration_sec:.0f}s)...")
+    print(f"[download] Downloading {'audio' if audio_only else 'video (<=1080p)'} for '{title}' ({duration_sec:.0f}s)...")
     for attempt in range(1, 4):
         try:
             with yt_dlp.YoutubeDL(dl_opts) as ydl:
@@ -167,23 +191,25 @@ def download_video(
                 continue
             raise RuntimeError(_classify_ytdlp_error(msg)) from exc
 
-    if not out_mp4.exists():
-        # Fallback if yt-dlp merged into another container
-        candidates = sorted(vid_dir.glob("source.*"))
-        media_files = [p for p in candidates if p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+    target_file = out_audio if audio_only else out_mp4
+    if not target_file.exists():
+        prefix = "audio.*" if audio_only else "source.*"
+        exts = {".m4a", ".webm", ".opus", ".mp3"} if audio_only else {".mp4", ".mkv", ".webm"}
+        candidates = sorted(vid_dir.glob(prefix))
+        media_files = [p for p in candidates if p.suffix.lower() in exts]
         if not media_files:
-            raise RuntimeError("Download completed, but no output video file was found.")
-        out_mp4 = media_files[0]
+            raise RuntimeError("Download completed, but no output media file was found.")
+        target_file = media_files[0]
 
     info_path.write_text(
         json.dumps({"id": video_id, "title": title, "duration": duration_sec}, indent=2),
         encoding="utf-8",
     )
-    print(f"[download] Saved to {out_mp4}")
+    print(f"[download] Saved to {target_file}")
     return DownloadResult(
         video_id=video_id,
         title=title,
         duration_sec=duration_sec,
-        video_path=out_mp4,
+        video_path=target_file,
         cache_dir=vid_dir,
     )

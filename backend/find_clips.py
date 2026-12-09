@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional, Sequence
 
 from google import genai
@@ -20,24 +22,28 @@ from backend.models import (
 
 logger = logging.getLogger("hookcut.find_clips")
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODELS = [
     GEMINI_MODEL,
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
 ]
-TWO_HOURS_SEC = 2 * 3600
-CHUNK_DURATION_SEC = 35 * 60  # 35-minute chunks when video > 2 hours
+LONG_VIDEO_THRESHOLD_SEC = 45 * 60
+CHUNK_DURATION_SEC = 30 * 60  # 30-minute chunks with 90s overlap for >45m podcasts
+CHUNK_OVERLAP_SEC = 90
+
+_MODEL_PREF_LOCK = threading.Lock()
+_PREFERRED_MODEL: Optional[str] = None
 
 
-def _build_system_prompt(target_clips: int) -> str:
+def _build_system_prompt(min_clips: int, max_clips: int) -> str:
     return (
         "You are an expert short-form video editor turning a long video into viral 9:16 Reels/Shorts.\n"
-        f"Select {min(5, target_clips)} to {max(5, target_clips)} standalone clips from the timestamped transcript.\n\n"
+        f"Select {min_clips} to {max_clips} standalone clips from the timestamped transcript.\n\n"
         "STRICT RULES:\n"
         "- Each clip MUST be 30 to 90 seconds long (ideal: 45-60 seconds).\n"
         "- Complete thought only: never cut mid-sentence. Must be standalone (no prior context needed).\n"
@@ -51,27 +57,54 @@ def _build_system_prompt(target_clips: int) -> str:
 
 
 def format_transcript_for_llm(segments: Sequence[TranscriptSegment]) -> str:
-    """Format transcript segments with [start - end] timestamps for Gemini."""
-    return "\n".join(f"[{seg.start:.2f} - {seg.end:.2f}] {seg.text}" for seg in segments)
+    """Compact adjacent short segments into ~12s blocks to reduce tokens on 2-3h videos."""
+    if not segments:
+        return ""
+    lines: List[str] = []
+    block_start = segments[0].start
+    block_end = segments[0].end
+    block_texts: List[str] = [segments[0].text]
+    word_count = len(segments[0].text.split())
+
+    for seg in segments[1:]:
+        dur = seg.end - block_start
+        seg_words = len(seg.text.split())
+        if dur <= 12.0 and (word_count + seg_words) <= 38 and (seg.start - block_end) <= 1.2:
+            block_end = seg.end
+            block_texts.append(seg.text)
+            word_count += seg_words
+        else:
+            lines.append(f"[{block_start:.2f} - {block_end:.2f}] {' '.join(block_texts)}")
+            block_start = seg.start
+            block_end = seg.end
+            block_texts = [seg.text]
+            word_count = seg_words
+
+    lines.append(f"[{block_start:.2f} - {block_end:.2f}] {' '.join(block_texts)}")
+    return "\n".join(lines)
 
 
 def _chunk_segments(
     segments: Sequence[TranscriptSegment],
     chunk_sec: float = CHUNK_DURATION_SEC,
+    overlap_sec: float = CHUNK_OVERLAP_SEC,
 ) -> List[List[TranscriptSegment]]:
+    """Split segments into overlapping time windows so clips at boundaries are never lost."""
     if not segments:
         return []
+    total_end = segments[-1].end
+    start_t = segments[0].start
+    step = max(60.0, chunk_sec - overlap_sec)
     chunks: List[List[TranscriptSegment]] = []
-    current: List[TranscriptSegment] = []
-    chunk_start = segments[0].start
-    for seg in segments:
-        if current and (seg.end - chunk_start) > chunk_sec:
-            chunks.append(current)
-            current = []
-            chunk_start = seg.start
-        current.append(seg)
-    if current:
-        chunks.append(current)
+
+    while start_t < total_end:
+        end_t = start_t + chunk_sec
+        chunk = [s for s in segments if s.end > start_t and s.start < end_t]
+        if chunk:
+            chunks.append(chunk)
+        if end_t >= total_end:
+            break
+        start_t += step
     return chunks
 
 
@@ -201,6 +234,13 @@ def postprocess_clips(
     return selected[:max_clips]
 
 
+def _ordered_models() -> List[str]:
+    with _MODEL_PREF_LOCK:
+        pref = _PREFERRED_MODEL
+    base = ([pref] if pref else []) + FALLBACK_MODELS
+    return list(dict.fromkeys(base))
+
+
 def _call_gemini_with_retry(
     client: genai.Client,
     system_prompt: str,
@@ -208,13 +248,14 @@ def _call_gemini_with_retry(
     language_hint: str,
     max_retries: int = 6,
 ) -> List[ClipCandidate]:
+    global _PREFERRED_MODEL
     user_prompt = (
         f"Detected language: {language_hint}\n"
         "Analyze the following timestamped transcript and return the best viral short-form clips:\n\n"
         f"{transcript_text}"
     )
 
-    models_to_try = list(dict.fromkeys(FALLBACK_MODELS))
+    models_to_try = _ordered_models()
     last_err: Optional[Exception] = None
     for attempt in range(1, max_retries + 1):
         model_name = models_to_try[(attempt - 1) % len(models_to_try)]
@@ -229,6 +270,8 @@ def _call_gemini_with_retry(
                     response_schema=ClipListResponse,
                 ),
             )
+            with _MODEL_PREF_LOCK:
+                _PREFERRED_MODEL = model_name
             parsed = response.parsed
             if isinstance(parsed, ClipListResponse):
                 return parsed.clips
@@ -239,7 +282,7 @@ def _call_gemini_with_retry(
             last_err = exc
             logger.warning("Gemini call failed on %s (attempt %d/%d): %s", model_name, attempt, max_retries, exc)
             if attempt < max_retries:
-                time.sleep(min(5, 2 * attempt))
+                time.sleep(min(4, 1.5 * attempt))
 
     raise RuntimeError(f"Gemini clip selection failed after {max_retries} attempts: {last_err}")
 
@@ -249,30 +292,45 @@ def find_clips(
     target_clips: int = 8,
     api_key: Optional[str] = None,
 ) -> List[ClipCandidate]:
-    """Find and rank 5-10 viral clips from a transcript using Gemini 2.5 Flash."""
+    """Find and rank 5-10 viral clips from a transcript using Gemini Flash (parallel chunks for >45m)."""
     key = api_key or os.getenv("GEMINI_API_KEY")
     if not key:
         raise RuntimeError(
             "GEMINI_API_KEY is not set. Add it to .env or your environment variables."
         )
 
-    client = genai.Client(api_key=key)
-    system_prompt = _build_system_prompt(target_clips)
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=35_000))
 
-    if transcript.duration_sec > TWO_HOURS_SEC:
-        chunks = _chunk_segments(transcript.segments, CHUNK_DURATION_SEC)
+    if transcript.duration_sec > LONG_VIDEO_THRESHOLD_SEC:
+        chunks = _chunk_segments(transcript.segments, CHUNK_DURATION_SEC, CHUNK_OVERLAP_SEC)
+        per_chunk_min = 3
+        per_chunk_max = max(4, min(6, (target_clips + len(chunks) - 1) // len(chunks) + 2))
+        chunk_prompt = _build_system_prompt(per_chunk_min, per_chunk_max)
         print(
-            f"[find_clips] Video > 2h ({transcript.duration_sec:.0f}s); "
-            f"splitting into {len(chunks)} chunks..."
+            f"[find_clips] Long video ({transcript.duration_sec / 60:.1f}m); "
+            f"analyzing {len(chunks)} overlapping 30m chunks in parallel..."
         )
         raw_clips: List[ClipCandidate] = []
-        for idx, chunk in enumerate(chunks, start=1):
-            print(f"[find_clips] Analyzing chunk {idx}/{len(chunks)}...")
-            chunk_text = format_transcript_for_llm(chunk)
-            raw_clips.extend(
-                _call_gemini_with_retry(client, system_prompt, chunk_text, transcript.language)
-            )
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            futures = {
+                pool.submit(
+                    _call_gemini_with_retry,
+                    client,
+                    chunk_prompt,
+                    format_transcript_for_llm(chunk),
+                    transcript.language,
+                ): idx
+                for idx, chunk in enumerate(chunks, start=1)
+            }
+            for fut in as_completed(futures):
+                c_idx = futures[fut]
+                res = fut.result()
+                print(f"[find_clips] Chunk {c_idx}/{len(chunks)} returned {len(res)} candidates.")
+                raw_clips.extend(res)
     else:
+        min_req = max(5, target_clips)
+        max_req = min(14, target_clips + 4)
+        system_prompt = _build_system_prompt(min_req, max_req)
         full_text = format_transcript_for_llm(transcript.segments)
         print(f"[find_clips] Sending transcript ({len(transcript.segments)} segments) to {GEMINI_MODEL}...")
         raw_clips = _call_gemini_with_retry(client, system_prompt, full_text, transcript.language)

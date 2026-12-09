@@ -2,12 +2,14 @@
 
 from backend.find_clips import (
     ClipCandidate,
+    _chunk_segments,
     filter_by_duration,
+    format_transcript_for_llm,
     postprocess_clips,
     remove_overlaps,
     snap_to_word_boundaries,
 )
-from backend.transcribe import Transcript, TranscriptSegment, WordTimestamp
+from backend.transcribe import Transcript, TranscriptSegment, WordTimestamp, _split_words_into_segments
 
 
 def _make_clip(start: float, end: float, score: int = 80, title: str = "Test Clip") -> ClipCandidate:
@@ -78,3 +80,39 @@ def test_postprocess_clips_end_to_end() -> None:
     result = postprocess_clips(raw, transcript, max_clips=8)
     assert [c.title for c in result] == ["Strong clip", "Second valid"]
     assert all(30.0 <= (c.end - c.start) <= 90.0 for c in result)
+
+
+def test_overlapping_chunk_segments_covers_boundaries() -> None:
+    segs = [
+        TranscriptSegment(start=float(i * 60), end=float(i * 60 + 55), text=f"seg {i}", words=[])
+        for i in range(150)  # 2.5 hours
+    ]
+    chunks = _chunk_segments(segs, chunk_sec=1800, overlap_sec=90)
+    assert len(chunks) >= 5
+    assert any(1710 <= s.start <= 1799 for s in chunks[0])
+    assert any(1710 <= s.start <= 1799 for s in chunks[1])
+
+
+def test_format_transcript_compacts_short_segments() -> None:
+    segs = [
+        TranscriptSegment(start=0.0, end=2.0, text="Hello everyone", words=[]),
+        TranscriptSegment(start=2.2, end=4.5, text="welcome back today.", words=[]),
+        TranscriptSegment(start=20.0, end=23.0, text="New topic starts here.", words=[]),
+    ]
+    formatted = format_transcript_for_llm(segs)
+    lines = formatted.splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("[0.00 - 4.50]")
+
+
+def test_split_words_into_segments_on_punctuation_and_pause() -> None:
+    words = [
+        WordTimestamp(text="Wait", start=0.0, end=0.3),
+        WordTimestamp(text="what?", start=0.4, end=0.8),
+        WordTimestamp(text="Next", start=2.0, end=2.3),
+        WordTimestamp(text="line", start=2.4, end=2.8),
+    ]
+    segs = _split_words_into_segments(words)
+    assert len(segs) == 2
+    assert segs[0].text == "Wait what?"
+    assert segs[1].text == "Next line"

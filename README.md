@@ -21,7 +21,18 @@ flowchart LR
 
 ---
 
-## Setup (Windows)
+## 1-Click Quick Start (Recommended for All Users)
+
+1. Download or clone this repository (`git clone https://github.com/jayantshringi/Hookcut.git`).
+2. Get a free Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
+3. Launch Hookcut:
+   - **Windows**: Double-click `setup_and_run.bat` (automatically checks/installs FFmpeg, Python 3.12, Node.js, creates `venv`, installs dependencies + CUDA libs if an NVIDIA GPU is present, and opens `http://localhost:5173`).
+   - **macOS / Linux**: Run `chmod +x setup_and_run.sh && ./setup_and_run.sh`.
+4. Paste your Gemini API key right into the banner in the web UI (saved locally to `.env`), paste any YouTube link, and click **Generate Shorts**.
+
+---
+
+## Manual Setup (Windows)
 
 ### Prerequisites
 - **Python 3.10–3.12** (Python 3.12 recommended for prebuilt `mediapipe` and `ctranslate2` wheels: `winget install Python.Python.3.12`)

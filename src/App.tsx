@@ -17,6 +17,7 @@ import {
   fetchHealth,
   fetchJob,
   fetchRecentJobs,
+  saveGeminiKey,
   type ClipItem,
   type HealthResponse,
   type JobStatusResponse,
@@ -63,6 +64,9 @@ export function App() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [legalTab, setLegalTab] = useState<'privacy' | 'terms' | null>(null);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [apiKeyError, setApiKeyError] = useState<string | null>(null);
+  const [savingKey, setSavingKey] = useState(false);
 
   useEffect(() => {
     fetchHealth()
@@ -146,6 +150,23 @@ export function App() {
     setTimeout(() => setCopiedIdx((cur) => (cur === clip.index ? null : cur)), 1800);
   }
 
+  async function handleSaveKey(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = apiKeyInput.trim();
+    if (!trimmed) return;
+    setSavingKey(true);
+    setApiKeyError(null);
+    try {
+      const updated = await saveGeminiKey(trimmed);
+      setHealth(updated);
+      setApiKeyInput('');
+    } catch (err) {
+      setApiKeyError(err instanceof Error ? err.message : 'Failed to save API key');
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
       <header className="border-b border-zinc-800/80 px-4 sm:px-6 py-3.5">
@@ -167,15 +188,49 @@ export function App() {
 
       <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 py-6 space-y-6">
         {health && !health.ok && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200 flex items-start gap-3">
-            <AlertCircle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <p className="font-semibold">Backend configuration issue</p>
-              {!health.ffmpeg && <p className="text-xs">{health.ffmpeg_error || 'ffmpeg not found on PATH.'}</p>}
-              {!health.gemini_api_key && (
-                <p className="text-xs">GEMINI_API_KEY is missing. Add it to your .env file and restart.</p>
-              )}
+          <div className="rounded-xl border border-amber-500/40 bg-amber-950/20 p-4 text-sm text-amber-100 space-y-3">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold">Quick Setup Required</p>
+                {!health.ffmpeg && <p className="text-xs text-rose-300">{health.ffmpeg_error || 'ffmpeg not found on PATH.'}</p>}
+                {!health.gemini_api_key && (
+                  <p className="text-xs text-zinc-300">
+                    Paste your free{' '}
+                    <a
+                      href="https://aistudio.google.com/apikey"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-amber-300 underline hover:text-amber-200"
+                    >
+                      Google AI Studio Gemini API key
+                    </a>{' '}
+                    below (saved locally to your machine&apos;s <code>.env</code>).
+                  </p>
+                )}
+              </div>
             </div>
+
+            {!health.gemini_api_key && (
+              <form onSubmit={handleSaveKey} className="flex flex-col sm:flex-row gap-2 pl-8">
+                <input
+                  type="password"
+                  required
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder="Paste GEMINI_API_KEY..."
+                  className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={savingKey || !apiKeyInput.trim()}
+                  className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50 cursor-pointer"
+                >
+                  {savingKey ? 'Saving…' : 'Save API Key'}
+                </button>
+              </form>
+            )}
+            {apiKeyError && <p className="text-xs text-rose-300 pl-8">{apiKeyError}</p>}
           </div>
         )}
 

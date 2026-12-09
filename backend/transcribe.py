@@ -1,4 +1,4 @@
-"""Step 2: Transcribe audio with faster-whisper (word-level timestamps + disk cache)."""
+"""Step 2: Fast batched transcription with faster-whisper (word-level timestamps + disk cache)."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
@@ -34,40 +36,66 @@ _register_nvidia_dll_dirs()
 
 import ctranslate2
 import numpy as np
-from faster_whisper import WhisperModel
+from faster_whisper import BatchedInferencePipeline, WhisperModel
 
 from backend.cut import find_ffmpeg
 from backend.models import Transcript, TranscriptSegment, WordTimestamp
 
 logger = logging.getLogger("hookcut.transcribe")
 
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE: Dict[Tuple[str, str, str], Tuple[WhisperModel, BatchedInferencePipeline]] = {}
+
+
+def _get_batched_pipeline(model_size: str, device: str, compute_type: str) -> BatchedInferencePipeline:
+    key = (model_size, device, compute_type)
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(key)
+        if cached is not None:
+            return cached[1]
+        mdl = WhisperModel(model_size, device=device, compute_type=compute_type)
+        batched = BatchedInferencePipeline(model=mdl)
+        _MODEL_CACHE[key] = (mdl, batched)
+        return batched
+
 
 def _decode_audio_16k_mono(video_path: Path) -> np.ndarray:
-    """Decode video_path audio to 16kHz mono float32 numpy array via ffmpeg (bypasses PyAV)."""
+    """Decode video_path audio to 16kHz mono float32 via temp file (low peak RAM for 2-3h videos)."""
     ffmpeg = find_ffmpeg()
-    cmd = [
-        ffmpeg,
-        "-nostdin",
-        "-threads",
-        "0",
-        "-i",
-        str(video_path),
-        "-f",
-        "s16le",
-        "-ac",
-        "1",
-        "-acodec",
-        "pcm_s16le",
-        "-ar",
-        "16000",
-        "-",
-    ]
-    proc = subprocess.run(cmd, capture_output=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"ffmpeg audio decode failed (code {proc.returncode}): {proc.stderr.decode(errors='ignore')[-400:]}"
-        )
-    return np.frombuffer(proc.stdout, np.int16).flatten().astype(np.float32) / 32768.0
+    with tempfile.NamedTemporaryFile(suffix=".pcm", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+
+    try:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-nostdin",
+            "-threads",
+            "0",
+            "-i",
+            str(video_path),
+            "-vn",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            str(tmp_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg audio decode failed (code {proc.returncode}): {proc.stderr.decode(errors='ignore')[-400:]}"
+            )
+        pcm = np.fromfile(tmp_path, dtype=np.int16)
+        audio = pcm.astype(np.float32)
+        audio *= 1.0 / 32768.0
+        return audio
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _select_device_and_compute() -> tuple[str, str]:
@@ -80,6 +108,45 @@ def _select_device_and_compute() -> tuple[str, str]:
     return "cpu", "int8"
 
 
+def _split_words_into_segments(
+    words: List[WordTimestamp],
+    pause_sec: float = 0.7,
+    max_words: int = 18,
+) -> List[TranscriptSegment]:
+    """Split batched Whisper words into crisp sentence/clause segments for Gemini."""
+    if not words:
+        return []
+    segments: List[TranscriptSegment] = []
+    cur: List[WordTimestamp] = []
+
+    for w in words:
+        if cur:
+            gap = w.start - cur[-1].end
+            ends_sentence = cur[-1].text.endswith((".", "!", "?", "।"))
+            if ends_sentence or gap >= pause_sec or len(cur) >= max_words:
+                segments.append(
+                    TranscriptSegment(
+                        start=cur[0].start,
+                        end=cur[-1].end,
+                        text=" ".join(item.text for item in cur),
+                        words=cur,
+                    )
+                )
+                cur = []
+        cur.append(w)
+
+    if cur:
+        segments.append(
+            TranscriptSegment(
+                start=cur[0].start,
+                end=cur[-1].end,
+                text=" ".join(item.text for item in cur),
+                words=cur,
+            )
+        )
+    return segments
+
+
 def transcribe_video(
     video_path: Path,
     video_id: str,
@@ -87,7 +154,7 @@ def transcribe_video(
     model_size: str = "small",
     language: str = "auto",
 ) -> Transcript:
-    """Transcribe video_path with word-level timestamps and cache JSON to disk."""
+    """Transcribe video_path with batched word-level timestamps and cache JSON to disk."""
     lang_key = language if language and language != "auto" else "auto"
     cache_path = cache_dir / f"transcript_{model_size}_{lang_key}.json"
     if cache_path.exists():
@@ -98,16 +165,19 @@ def transcribe_video(
     lang_arg: Optional[str] = None if lang_key == "auto" else lang_key
 
     def _run_transcribe(dev: str, ctype: str):
+        batch_sz = 16 if dev == "cuda" else 4
         print(
-            f"[transcribe] Loading faster-whisper '{model_size}' "
-            f"(device={dev}, compute_type={ctype}, language={lang_key})..."
+            f"[transcribe] Loading faster-whisper '{model_size}' batched "
+            f"(device={dev}, compute_type={ctype}, batch_size={batch_sz}, language={lang_key})..."
         )
-        mdl = WhisperModel(model_size, device=dev, compute_type=ctype)
-        segs_iter, tr_info = mdl.transcribe(
+        pipeline = _get_batched_pipeline(model_size, dev, ctype)
+        segs_iter, tr_info = pipeline.transcribe(
             audio,
+            batch_size=batch_sz,
             language=lang_arg,
             word_timestamps=True,
             vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
         )
         return list(segs_iter), tr_info
 
@@ -121,8 +191,8 @@ def transcribe_video(
         else:
             raise
 
-    segments: list[TranscriptSegment] = []
     all_words: list[WordTimestamp] = []
+    fallback_segments: list[TranscriptSegment] = []
 
     for seg in raw_segments:
         seg_words: list[WordTimestamp] = []
@@ -140,15 +210,17 @@ def transcribe_video(
             all_words.append(wt)
 
         seg_text = seg.text.strip()
-        if seg_text:
-            segments.append(
+        if seg_text and not seg_words:
+            fallback_segments.append(
                 TranscriptSegment(
                     start=round(float(seg.start), 3),
                     end=round(float(seg.end), 3),
                     text=seg_text,
-                    words=seg_words,
+                    words=[],
                 )
             )
+
+    segments = _split_words_into_segments(all_words) if all_words else fallback_segments
 
     detected_lang = getattr(info, "language", lang_key) or lang_key
     duration_sec = float(getattr(info, "duration", 0.0) or (segments[-1].end if segments else 0.0))

@@ -67,7 +67,7 @@ def transliterate_clips_words_to_roman(
         logger.warning("GEMINI_API_KEY missing; keeping native Devanagari captions.")
         return [list(cw) for cw in clips_words]
 
-    client = genai.Client(api_key=key)
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=45_000))
     models = [
         os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
         "gemini-3.5-flash",

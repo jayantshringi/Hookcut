@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -18,6 +19,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.captions import (
@@ -36,7 +38,7 @@ from backend.export import (
     write_metadata,
 )
 from backend.find_clips import find_clips
-from backend.reframe import render_vertical_clip
+from backend.reframe import get_face_detector, render_vertical_clip
 from backend.transcribe import transcribe_video
 
 load_dotenv()
@@ -63,6 +65,10 @@ class CreateJobRequest(BaseModel):
     caption_script: str = Field(default="auto")
     caption_style: str = Field(default="clean-minimal")
     insecure: bool = Field(default=False)
+
+
+class ConfigUpdateRequest(BaseModel):
+    gemini_api_key: str = Field(..., min_length=10)
 
 
 _jobs_lock = threading.Lock()
@@ -161,44 +167,65 @@ def _run_job(job_id: str) -> None:
 
         out_dir = get_video_output_dir(dl.title)
         exported_entries: List[Dict[str, Any]] = []
+        entries_lock = threading.Lock()
         t_render_start = time.perf_counter()
+        get_face_detector()
 
+        total = len(clips)
+        completed_count = 0
+
+        def _render_one_api(idx: int, clip: Any, clip_words: Any, work_dir: Path) -> None:
+            nonlocal completed_count
+            if _is_cancelled(job_id):
+                return
+            try:
+                ass_path = None
+                if clip_words:
+                    ass_path = work_dir / f"subs_{idx:02d}.ass"
+                    generate_ass_subtitles(clip_words, ass_path, style_id=style_id)
+
+                rendered = work_dir / f"clip_{idx:02d}.mp4"
+                render_vertical_clip(
+                    source_video=dl.video_path,
+                    start=clip.start,
+                    end=clip.end,
+                    output_path=rendered,
+                    ass_path=ass_path,
+                    normalize_audio=True,
+                )
+
+                dest_path = export_clip_file(rendered, out_dir, idx)
+                entry = build_clip_metadata_entry(clip, dest_path.name, idx)
+                with entries_lock:
+                    exported_entries.append(entry)
+                    exported_entries.sort(key=lambda e: int(e["index"]))
+                    completed_count += 1
+                    pct = 50 + int((completed_count / max(1, total)) * 45)
+                    _update_job(
+                        job_id,
+                        step=f"Rendered {completed_count}/{total} clips",
+                        percent=pct,
+                        clips=list(exported_entries),
+                        output_dir=str(out_dir),
+                        timings=dict(timings),
+                    )
+            except Exception as exc:
+                logger.error("Job %s clip %d failed: %s", job_id, idx, exc)
+
+        _update_job(job_id, step=f"Rendering {total} clips (parallel)...", percent=52, timings=dict(timings))
         with tempfile.TemporaryDirectory(prefix="hookcut_api_") as work_str:
             work_dir = Path(work_str)
-            total = len(clips)
-            for idx, (clip, clip_words) in enumerate(zip(clips, per_clip_words), start=1):
-                if _is_cancelled(job_id):
-                    _update_job(job_id, status="cancelled", step="Cancelled")
-                    return
-                pct = 50 + int(((idx - 1) / max(1, total)) * 45)
-                _update_job(
-                    job_id,
-                    step=f"Rendering clip {idx}/{total}: {clip.title[:36]}",
-                    percent=pct,
-                    timings=dict(timings),
-                )
-                try:
-                    ass_path = None
-                    if clip_words:
-                        ass_path = work_dir / f"subs_{idx:02d}.ass"
-                        generate_ass_subtitles(clip_words, ass_path, style_id=style_id)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [
+                    pool.submit(_render_one_api, idx, clip, clip_words, work_dir)
+                    for idx, (clip, clip_words) in enumerate(zip(clips, per_clip_words), start=1)
+                ]
+                for fut in as_completed(futs):
+                    fut.result()
 
-                    rendered = work_dir / f"clip_{idx:02d}.mp4"
-                    render_vertical_clip(
-                        source_video=dl.video_path,
-                        start=clip.start,
-                        end=clip.end,
-                        output_path=rendered,
-                        ass_path=ass_path,
-                        normalize_audio=True,
-                    )
-
-                    dest_path = export_clip_file(rendered, out_dir, idx)
-                    entry = build_clip_metadata_entry(clip, dest_path.name, idx)
-                    exported_entries.append(entry)
-                    _update_job(job_id, clips=list(exported_entries), output_dir=str(out_dir))
-                except Exception as exc:
-                    logger.error("Job %s clip %d failed: %s", job_id, idx, exc)
+        if _is_cancelled(job_id):
+            _update_job(job_id, status="cancelled", step="Cancelled")
+            return
 
         if not exported_entries:
             raise RuntimeError("All candidate clips failed during processing.")
@@ -258,6 +285,25 @@ def health() -> Dict[str, Any]:
         "ffmpeg_error": ffmpeg_err,
         "gemini_api_key": gemini_ok,
     }
+
+
+@app.post("/api/config")
+def update_config(req: ConfigUpdateRequest) -> Dict[str, Any]:
+    key = req.gemini_api_key.strip()
+    if not key or key == "your_gemini_api_key_here":
+        raise HTTPException(status_code=400, detail="Please enter a valid Gemini API key.")
+
+    os.environ["GEMINI_API_KEY"] = key
+    env_path = Path(".env")
+    lines: List[str] = []
+    if env_path.exists():
+        lines = [
+            ln for ln in env_path.read_text(encoding="utf-8").splitlines()
+            if not ln.startswith("GEMINI_API_KEY=")
+        ]
+    lines.append(f"GEMINI_API_KEY={key}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return health()
 
 
 @app.get("/api/jobs")
@@ -337,3 +383,8 @@ def get_clip(job_id: str, clip_num: int) -> FileResponse:
         media_type="video/mp4",
         filename=clip_path.name,
     )
+
+
+_DIST_DIR = Path("dist")
+if _DIST_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(_DIST_DIR), html=True), name="frontend")
