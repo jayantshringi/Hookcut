@@ -372,6 +372,7 @@ def render_vertical_clip(
     duration = max(0.1, end - start)
 
     src_w, src_h, fps = _probe_video_stream(source_video)
+    out_fps = 30.0 if fps > 35.0 else fps
     samples = _sample_faces_ffmpeg(ffmpeg, source_video, start, duration, src_w, src_h, sample_fps=sample_fps)
     keyframes = smooth_crop_path(samples)
 
@@ -394,7 +395,7 @@ def render_vertical_clip(
         "-i",
         str(source_video),
         "-vf",
-        f"fps={fps:.6f}",
+        f"fps={out_fps:.6f}",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -417,7 +418,7 @@ def render_vertical_clip(
         "-s",
         f"{TARGET_W}x{TARGET_H}",
         "-r",
-        f"{fps:.6f}",
+        f"{out_fps:.6f}",
         "-i",
         "pipe:0",
         "-ss",
@@ -440,7 +441,7 @@ def render_vertical_clip(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "superfast",
         "-crf",
         "19",
         "-pix_fmt",
@@ -487,7 +488,7 @@ def render_vertical_clip(
             if len(buf) < frame_bytes:
                 break
             frame = np.frombuffer(buf, dtype=np.uint8).reshape((src_h, src_w, 3))
-            cx, cy, mode = _interpolate_keyframe(keyframes, render_idx / fps)
+            cx, cy, mode = _interpolate_keyframe(keyframes, render_idx / out_fps)
 
             if mode == "blurred-background" and src_w > src_h:
                 out_frame = _render_blurred_bg_frame(frame, src_w, src_h)
