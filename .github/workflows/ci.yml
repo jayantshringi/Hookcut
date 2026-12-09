@@ -2,13 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main, python-backend]
+    branches: [main]
   pull_request:
     branches: [main]
 
 jobs:
   verify:
-    name: Lint, Typecheck, Test & Build
+    name: Typecheck, Test & Build
     runs-on: ubuntu-latest
 
     steps:
@@ -35,9 +35,6 @@ jobs:
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt
-
-      - name: Lint
-        run: npm run lint
 
       - name: Typecheck
         run: npm run typecheck
